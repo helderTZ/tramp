@@ -1,0 +1,143 @@
+use std::ffi::c_void;
+
+pub trait FnPtr {
+    type Args;
+
+    fn address(&self) -> *mut u8;
+}
+
+macro_rules! fn_ptr {
+    ($($arg:ident),*) => {
+        impl<$($arg,)* R> FnPtr for fn($($arg),*) -> R {
+            type Args = ($($arg,)*);
+            fn address(&self) -> *mut u8 {
+                *self as *const () as *mut u8
+            }
+        }
+    }
+}
+
+fn_ptr!();
+fn_ptr!(A1);
+fn_ptr!(A1, A2);
+fn_ptr!(A1, A2, A3);
+fn_ptr!(A1, A2, A3, A4);
+fn_ptr!(A1, A2, A3, A4, A5);
+fn_ptr!(A1, A2, A3, A4, A5, A6);
+fn_ptr!(A1, A2, A3, A4, A5, A6, A7);
+fn_ptr!(A1, A2, A3, A4, A5, A6, A7, A8);
+fn_ptr!(A1, A2, A3, A4, A5, A6, A7, A8, A9);
+fn_ptr!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10);
+
+struct Mock<F: FnPtr> {
+    orig: F,
+    mock: F,
+    overwritten: [u8; 14],
+}
+
+// jmp qword ptr [rip + 0]
+// dq <destination>
+fn make_jmp(to: usize) -> [u8; 14] {
+    let mut bytes = [0u8; 14];
+    bytes[0] = 0xFF;
+    bytes[1] = 0x25;
+    // bytes 2..6 are zero
+    bytes[6..14].copy_from_slice(&(to as u64).to_le_bytes());
+
+    bytes
+}
+
+fn change_memory_permissions(addr: *mut u8, len: usize, perms: libc::c_int) {
+    unsafe {
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let start = addr as usize & !(page_size -1);
+        let end = (addr as usize + 64 + page_size - 1) & !(page_size - 1);
+
+        libc::mprotect(
+            start as *mut c_void,
+            end - start,
+            perms
+        );
+    }
+}
+
+impl<F: FnPtr> Mock<F> {
+    pub fn new(orig: F, mock: F) -> Self {
+        // make .text at function orig writable
+        change_memory_permissions(
+            orig.address(),
+            14,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
+        );
+        
+        let mut overwritten = [0u8; 14];
+        unsafe {
+            // install trampoline
+            orig.address().copy_to(overwritten.as_mut_ptr(), 14);
+            let jump = make_jmp(mock.address() as usize);
+            jump.as_ptr().copy_to(orig.address(), 14);
+        }
+
+        // restore original permissions
+        change_memory_permissions(
+            orig.address(),
+            14,
+            libc::PROT_READ | libc::PROT_EXEC
+        );
+        
+        // trampoline will be in effect until this obejct drops
+        Self {orig, mock, overwritten}
+    }
+}
+
+impl<F: FnPtr> Drop for Mock<F> {
+    fn drop(&mut self) {
+        // make .text at function orig writable
+        change_memory_permissions(
+            self.orig.address(),
+            14,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
+        );
+        
+        unsafe {
+            // uninstall trampoline
+            self.overwritten.as_ptr().copy_to(self.orig.address(), 14);
+        }
+
+        // restore original permissions
+        change_memory_permissions(
+            self.orig.address(),
+            14,
+            libc::PROT_READ | libc::PROT_EXEC
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[inline(never)]
+    fn totally_normal_function() -> u32 {
+        println!("Normal function");
+        return 42;
+    }
+
+    #[inline(never)]
+    fn totally_normal_function_mock() -> u32 {
+        println!("Mocked function");
+        return 0xDEADBEEF;
+    }
+
+    #[test]
+    fn it_works() {
+        assert_eq!(totally_normal_function(), 42);
+        {
+            let _mock = Mock::new(
+                totally_normal_function as fn() -> u32,
+                totally_normal_function_mock as fn() -> u32);
+            assert_eq!(totally_normal_function(), 0xDEADBEEF);
+        }
+        assert_eq!(totally_normal_function(), 42);
+    }
+}
