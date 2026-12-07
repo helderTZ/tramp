@@ -43,20 +43,40 @@ fn_ptr!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10);
 
 method_ptr!();
 
+#[cfg(target_arch = "x86_64")]
+const JMP_BYTES: usize = 14;
+
+#[cfg(target_arch = "aarch64")]
+const JMP_BYTES: usize = 16;
+
 pub struct Mock<F: FnPtr> {
     orig: F,
     _mock: F,
-    overwritten: [u8; 14],
+    overwritten: [u8; JMP_BYTES],
 }
 
 // jmp qword ptr [rip + 0]
 // dq <destination>
+#[cfg(target_arch = "x86_64")]
 fn make_jmp(to: usize) -> [u8; 14] {
-    let mut bytes = [0u8; 14];
+    let mut bytes = [0u8; JMP_BYTES];
     bytes[0] = 0xFF;
     bytes[1] = 0x25;
     // bytes 2..6 are zero
     bytes[6..14].copy_from_slice(&(to as u64).to_le_bytes());
+
+    bytes
+}
+
+// ldr x16, #8
+// br x16
+// .quad <destination>
+#[cfg(target_arch = "aarch64")]
+fn make_jmp(to: usize) -> [u8; JMP_BYTES] {
+    let mut bytes = [0u8; JMP_BYTES];
+    bytes[0..4].copy_from_slice(&0x58000050u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&0xD61F0200u32.to_le_bytes());
+    bytes[8..16].copy_from_slice(&(to as u64).to_le_bytes());
 
     bytes
 }
@@ -83,12 +103,12 @@ impl<F: FnPtr> Mock<F> {
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
         );
         
-        let mut overwritten = [0u8; 14];
+        let mut overwritten = [0u8; JMP_BYTES];
         unsafe {
             // install trampoline
-            orig.address().copy_to(overwritten.as_mut_ptr(), 14);
+            orig.address().copy_to(overwritten.as_mut_ptr(), JMP_BYTES);
             let jump = make_jmp(mock.address() as usize);
-            jump.as_ptr().copy_to(orig.address(), 14);
+            jump.as_ptr().copy_to(orig.address(), JMP_BYTES);
         }
 
         // restore original permissions
@@ -112,7 +132,7 @@ impl<F: FnPtr> Drop for Mock<F> {
         
         unsafe {
             // uninstall trampoline
-            self.overwritten.as_ptr().copy_to(self.orig.address(), 14);
+            self.overwritten.as_ptr().copy_to(self.orig.address(), JMP_BYTES);
         }
 
         // restore original permissions
