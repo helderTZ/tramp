@@ -17,6 +17,18 @@ macro_rules! fn_ptr {
     }
 }
 
+macro_rules! method_ptr {
+    () => {
+        impl<T: 'static, R> FnPtr for for<'a> fn(&'a T) -> R {
+            type Args = (&'static T,);
+            fn address(&self) -> *mut u8 {
+                *self as *const () as *mut u8
+            }
+        }
+    }
+}
+
+
 fn_ptr!();
 fn_ptr!(A1);
 fn_ptr!(A1, A2);
@@ -29,9 +41,11 @@ fn_ptr!(A1, A2, A3, A4, A5, A6, A7, A8);
 fn_ptr!(A1, A2, A3, A4, A5, A6, A7, A8, A9);
 fn_ptr!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10);
 
-struct Mock<F: FnPtr> {
+method_ptr!();
+
+pub struct Mock<F: FnPtr> {
     orig: F,
-    mock: F,
+    _mock: F,
     overwritten: [u8; 14],
 }
 
@@ -47,7 +61,7 @@ fn make_jmp(to: usize) -> [u8; 14] {
     bytes
 }
 
-fn change_memory_permissions(addr: *mut u8, len: usize, perms: libc::c_int) {
+fn change_memory_permissions(addr: *mut u8, perms: libc::c_int) {
     unsafe {
         let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
         let start = addr as usize & !(page_size -1);
@@ -66,7 +80,6 @@ impl<F: FnPtr> Mock<F> {
         // make .text at function orig writable
         change_memory_permissions(
             orig.address(),
-            14,
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
         );
         
@@ -81,12 +94,11 @@ impl<F: FnPtr> Mock<F> {
         // restore original permissions
         change_memory_permissions(
             orig.address(),
-            14,
             libc::PROT_READ | libc::PROT_EXEC
         );
         
         // trampoline will be in effect until this obejct drops
-        Self {orig, mock, overwritten}
+        Self {orig, _mock: mock, overwritten}
     }
 }
 
@@ -95,7 +107,6 @@ impl<F: FnPtr> Drop for Mock<F> {
         // make .text at function orig writable
         change_memory_permissions(
             self.orig.address(),
-            14,
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC
         );
         
@@ -107,7 +118,6 @@ impl<F: FnPtr> Drop for Mock<F> {
         // restore original permissions
         change_memory_permissions(
             self.orig.address(),
-            14,
             libc::PROT_READ | libc::PROT_EXEC
         );
     }
@@ -129,8 +139,23 @@ mod tests {
         return 0xDEADBEEF;
     }
 
+    struct NormalStruct {
+        a: u32
+    }
+
+    impl NormalStruct {
+        fn new(a: u32) -> Self {
+            Self { a }
+        }
+
+        fn method(&self) -> u32 {
+            println!("Normal method");
+            self.a * 2
+        }
+    }
+
     #[test]
-    fn it_works() {
+    fn works_for_free_functions() {
         assert_eq!(totally_normal_function(), 42);
         {
             let _mock = Mock::new(
@@ -139,5 +164,19 @@ mod tests {
             assert_eq!(totally_normal_function(), 0xDEADBEEF);
         }
         assert_eq!(totally_normal_function(), 42);
+    }
+
+    #[test]
+    fn works_for_methods() {
+        let orig = NormalStruct::new(10);
+        assert_eq!(orig.method(), 20);
+        {
+            let _mock = Mock::new(
+                NormalStruct::method as fn(&NormalStruct) -> u32,
+                |_| { println!("Mocked method"); 0xDEADBEEF }
+            );
+            assert_eq!(orig.method(), 0xDEADBEEF);
+        }
+        assert_eq!(orig.method(), 20);
     }
 }
